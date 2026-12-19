@@ -13,3 +13,6 @@ data/previews/
 
 # AI readings of uploaded files stay private; only the examples' readings are published
 data/saved_readings/uploads/
+
+# scorer output (python scripts/score.py)
+scores/

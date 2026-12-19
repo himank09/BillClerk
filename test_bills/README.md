@@ -1,6 +1,6 @@
 # Test bills: try BillClerk yourself
 
-Invoices BillClerk has never seen, one problem each. Upload them on the Check page like any real invoice. They aren't among the saved examples, so Gemini reads each one live (5 to 40 seconds).
+Invoices BillClerk has never seen, one problem each. Upload them on the Check page like any real invoice. They aren't among the saved examples, so Gemini reads each one live (usually 2 to 3 seconds).
 
 **Before you start:** go to History and press *Clear history*, so earlier checks don't change the results.
 

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -132,11 +133,6 @@ def has_text_layer(path):
             pdf.close()
 
 
-# temporary problems on Google's side: worth retrying (compared in lower case)
-TRANSIENT = ("503", "unavailable", "429", "resource_exhausted", "overloaded", "timed out", "timeout",
-             "500", "internal", "504", "deadline")
-
-
 def _today_note():
     # a hand-written year is easy to misread (a 6 taken for a 4); knowing today's date helps the reader
     return (f"\nToday's date is {time.strftime('%d %B %Y')}. Bills are usually recent, but copy every date exactly "
@@ -170,7 +166,7 @@ def reread_date(path, progress=print):
     if os.environ.get("EXTRACTOR", "gemini").lower() == "mock" or has_text_layer(path)[0]:
         return None
     cache = reading_file(path).with_suffix(".date.json")
-    if cache.exists():
+    if cache.exists() and os.environ.get("NO_CACHE") != "1":
         c = json.loads(cache.read_text(encoding="utf-8"))
         return c["date_as_written"], c["year_is_clear"]
     ask = ("Look only at the date written on this bill (it is often hand-written). Write it exactly as written. "
@@ -185,40 +181,129 @@ def reread_date(path, progress=print):
     return got["date_as_written"], got["year_is_clear"]
 
 
+# Models that read bills, in order of preference. Chosen by scripts/score.py on all 51 bills
+# (13 examples + 38 test bills) and scripts/compare_models.py, December 2026:
+#   gemini-3.1-flash-lite  51/51 right, median 2.8 s, and the most available on the free tier
+#   gemini-3.5-flash-lite  just as fast; the first to step in
+#   gemini-3.6-flash       slower (13-60 s) but a different, larger model
+#   gemini-3.7-flash       slower still; the last resort
+# GEMINI_MODELS="a,b,c" replaces the list; GEMINI_MODEL="a" puts one model first.
+MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash"]
+BACKUP_AFTER_S = 10   # no answer yet: ask the next model too, and take whichever answers first
+CALL_TIMEOUT_S = 60   # give up on one call (Google sometimes holds a busy request for 90 s)
+GIVE_UP_AFTER_S = 150  # stop trying altogether: the bill is held for a person instead
+BUSY_PAUSE_S = 30     # a model that says it's busy is skipped for this long, unless Google says how long
+_resting = {}         # model -> time until which it's skipped (busy, over quota, or gone for good)
+_resting_lock = threading.Lock()
+
+# answers that mean "this model, right now": switch to the next one (compared in lower case)
+BUSY = ("503", "unavailable", "429", "resource_exhausted", "overloaded", "timed out", "timeout",
+        "500", "internal", "504", "deadline")
+# answers that mean the request itself can't work with any model: stop at once
+FATAL = ("api_key_invalid", "api key not valid", "permission_denied", "401", "403")
+
+
+def model_order(ready_only=False):
+    """The models to try, best first. Resting ones (busy a moment ago) go to the back, or are
+    left out with ready_only; models that are gone for good (404) are always left out."""
+    listed = os.environ.get("GEMINI_MODELS")
+    order = [m.strip() for m in listed.split(",") if m.strip()] if listed else list(MODELS)
+    first = os.environ.get("GEMINI_MODEL")
+    if first and not listed:
+        order = [first] + [m for m in order if m != first]
+    now = time.time()
+    with _resting_lock:
+        ready = [m for m in order if _resting.get(m, 0) <= now]
+        tired = [m for m in order if 0 < _resting.get(m, 0) - now < float("inf")]
+    return ready if ready_only else ready + tired
+
+
+def _rest(model, seconds):
+    with _resting_lock:
+        _resting[model] = time.time() + seconds
+
+
+def _rest_for(msg):
+    """How long to leave a busy model alone: as long as Google says ('retry in 7.5s', or a
+    retryDelay of '7s'), otherwise BUSY_PAUSE_S. Per-minute limits clear in seconds."""
+    m = re.search(r"retry(?:delay'?\s*:\s*'?| in )(\d+(?:\.\d+)?)s", msg)
+    return min(float(m.group(1)) + 0.5, 3600) if m else BUSY_PAUSE_S
+
+
 def _ask(contents, schema, progress=print):
+    """Read with the best model that's free. A busy model is skipped straight away (and rested
+    for as long as Google asks); a slow one gets the next model asked alongside, and whichever
+    answers first is used; a model whose rest is over is asked again. Returns (answer, model)."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     from google import genai
     from google.genai import types
-    # fail fast: we handle retries ourselves so the user sees what's happening
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
-                          http_options=types.HttpOptions(timeout=90_000,
+                          http_options=types.HttpOptions(timeout=CALL_TIMEOUT_S * 1000,
                                                          retry_options=types.HttpRetryOptions(attempts=1)))
     config = types.GenerateContentConfig(response_mime_type="application/json",
                                          response_schema=schema, temperature=0)
-    # first choice from env, then fallbacks if a model is busy or retired
-    models = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-3.6-flash",
-                          "gemini-3-flash-preview", "gemini-3.1-flash-lite"] if m]
-    last = None
-    for model in dict.fromkeys(models):
-        for attempt, wait in enumerate([3, 8, 0], 1):
-            progress(f"reading with {model}" + (f" (attempt {attempt})" if attempt > 1 else "") + "…")
-            try:
-                resp = client.models.generate_content(model=model, contents=contents, config=config)
-                inv = resp.parsed if resp.parsed is not None else schema.model_validate_json(resp.text)
-                return inv.model_dump(), model
-            except Exception as e:
-                last, msg = e, str(e)
-                if "404" in msg or "not found" in msg.lower():
-                    progress(f"{model} isn't available, trying the next model")
+
+    def call(model):
+        resp = client.models.generate_content(model=model, contents=contents, config=config)
+        answer = resp.parsed if resp.parsed is not None else schema.model_validate_json(resp.text)
+        return answer.model_dump()
+
+    pool = ThreadPoolExecutor(max_workers=max(len(model_order()), 1))
+    running, failed, last = {}, set(), None    # failed: models that couldn't read this bill at all
+    deadline = time.monotonic() + GIVE_UP_AFTER_S
+
+    def start_next(why=None):
+        model = next((m for m in model_order(ready_only=True)
+                      if m not in running.values() and m not in failed), None)
+        if model:
+            progress((f"{why}, asking {model}" if why else f"reading with {model}") + "…")
+            running[pool.submit(call, model)] = model
+        return model
+
+    def soonest_back():
+        """Seconds until the first resting model may be asked again (None: none will be)."""
+        order, now = model_order(), time.time()   # model_order takes the lock itself
+        with _resting_lock:
+            waits = [_resting[m] - now for m in order if m not in failed and m in _resting
+                     and 0 < _resting[m] - now < float("inf")]
+        return min(waits) if waits else None
+
+    try:
+        why = None
+        while (left := deadline - time.monotonic()) > 0:
+            if not running and not start_next(why):
+                back = soonest_back()               # every model is resting: wait for the first one back
+                if back is None or back >= left:
                     break
-                if any(t in msg.lower() for t in TRANSIENT):
-                    if wait:
-                        progress(f"{model} is busy ({msg[:3]}), retrying in {wait}s")
-                        time.sleep(wait)
-                        continue
-                    progress(f"{model} still busy, switching model")
-                    break
-                raise
-    raise RuntimeError(f"Gemini could not read the invoice: {str(last)[:200]}")
+                progress(f"every model is busy, trying again in {back:.0f}s…")
+                time.sleep(back + 0.05)
+                continue
+            done, _ = wait(running, timeout=min(BACKUP_AFTER_S, left), return_when=FIRST_COMPLETED)
+            if not done:                            # slow: bring in another model alongside
+                start_next(f"{', '.join(running.values())} is slow")
+                continue
+            for future in done:
+                model = running.pop(future)
+                try:
+                    return future.result(), model
+                except Exception as e:
+                    last, msg = e, str(e).lower()
+                    if any(f in msg for f in FATAL):
+                        raise
+                    if "404" in msg or "not found" in msg:
+                        _rest(model, float("inf"))  # retired or renamed: don't ask again
+                        why = f"{model} isn't available"
+                    elif any(b in msg for b in BUSY):
+                        _rest(model, _rest_for(msg))
+                        why = f"{model} is busy"
+                    else:
+                        failed.add(model)
+                        why = f"{model} couldn't read it"
+                    start_next(why)                 # straight on to the next model, no waiting
+        raise RuntimeError("no model could read the invoice in time"
+                           + (f" (last error: {str(last)[:160]})" if last else ""))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)   # a slower call still running is left to finish on its own
 
 
 def _mock(path):
