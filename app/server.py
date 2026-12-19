@@ -1,6 +1,7 @@
 """The web app's server: uploads, the live check stream, history, the audit
 trail and the rules page. Start it with `python start_app.py`."""
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -8,6 +9,8 @@ import queue
 import re
 import threading
 import time
+import uuid
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -49,8 +52,54 @@ SAMPLES = {  # *word* is shown highlighted
 
 app = FastAPI(title="BillClerk")
 
+# On the public site several people use the app at once. Each browser gets its own history,
+# records and uploads, kept apart by a cookie, so one visitor pressing Clear history (or
+# starting the guided tour, which clears first) can't wipe another's work halfway through.
+# A copy on your own computer keeps one shared history, which the command line also uses.
+SEPARATE_VISITORS = os.environ.get("SEPARATE_VISITORS") == "1"
+COOKIE = "billclerk_visitor"
+
+
+class VisitorSpace:
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not SEPARATE_VISITORS:
+            return await self.inner(scope, receive, send)
+        headers = dict(scope["headers"])
+        jar = SimpleCookie()
+        with contextlib.suppress(CookieError):
+            jar.load(headers.get(b"cookie", b"").decode("latin-1"))
+        space = jar[COOKIE].value if COOKIE in jar else ""
+        new = not re.fullmatch(r"[0-9a-f]{32}", space)   # only our own ids: the id becomes a folder name
+        if new:
+            space = uuid.uuid4().hex
+        secure = "; Secure" if headers.get(b"x-forwarded-proto") == b"https" or scope.get("scheme") == "https" else ""
+        cookie = f"{COOKIE}={space}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax{secure}".encode()
+
+        async def send_with_cookie(message):
+            if new and message["type"] == "http.response.start":
+                message = dict(message, headers=[*message.get("headers", []), (b"set-cookie", cookie)])
+            await send(message)
+
+        token = records.SPACE.set(space)
+        try:
+            await self.inner(scope, receive, send_with_cookie)
+        finally:
+            records.SPACE.reset(token)
+
+
+app.add_middleware(VisitorSpace)
+
 # The launcher page on GitHub Pages checks whether this server is awake.
 app.add_middleware(CORSMiddleware, allow_origins=["https://himank09.github.io"], allow_methods=["GET"])
+
+
+def _uploads():
+    """This visitor's uploads folder."""
+    space = records.SPACE.get()
+    return UPLOADS if space is None else records.SPACES / space / "uploads"
 
 
 @app.get("/api/ping")
@@ -63,7 +112,7 @@ def ping():
 # AI's reading of it. Deleting an upload removes all three. The sample invoices
 # are never deleted.
 def _forget_file(name):
-    p = UPLOADS / Path(name).name
+    p = _uploads() / Path(name).name
     if not p.exists():
         return
     reading = reading_file(p)
@@ -87,18 +136,24 @@ def _delete_upload(con, name):
 
 
 def _purge_old():
-    """Delete uploads that were never saved to records and are older than the limit."""
-    if not UPLOADS.exists():
-        return
+    """Delete uploads that were never saved to records and are older than the limit, for every visitor."""
+    spaces = [None] + (sorted(d.name for d in records.SPACES.iterdir() if d.is_dir()) if records.SPACES.exists() else [])
     cutoff = time.time() - KEEP_UNSAVED_HOURS * 3600
-    con = records.connect()
-    try:
-        for f in UPLOADS.iterdir():
-            if f.is_file() and f.stat().st_mtime < cutoff:
-                with contextlib.suppress(HTTPException):  # saved to records: keep it
-                    _delete_upload(con, f.name)
-    finally:
-        con.close()
+    for space in spaces:
+        token = records.SPACE.set(space)
+        try:
+            if not _uploads().exists():
+                continue
+            con = records.connect()
+            try:
+                for f in _uploads().iterdir():
+                    if f.is_file() and f.stat().st_mtime < cutoff:
+                        with contextlib.suppress(HTTPException):  # saved to records: keep it
+                            _delete_upload(con, f.name)
+            finally:
+                con.close()
+        finally:
+            records.SPACE.reset(token)
 
 
 with contextlib.suppress(Exception):
@@ -111,7 +166,7 @@ def _expected():
 
 def _find(name):
     name = Path(name).name  # no directory tricks
-    for d in (INVOICES, UPLOADS):
+    for d in (INVOICES, _uploads()):
         p = d / name
         if p.exists():
             return p
@@ -136,19 +191,36 @@ def samples():
 
 
 # On the public site anyone can upload, and each new file costs a Gemini call.
-# Keep it to a sensible number per visitor so nobody can use up the quota.
+# Keep it to a sensible number per visitor so nobody can use up the quota, and cap the
+# whole site too, in case a visitor's address can't be told apart from another's.
 UPLOADS_PER_HOUR = int(os.environ.get("UPLOADS_PER_HOUR", 20))
-_recent = {}
+UPLOADS_PER_HOUR_ALL = int(os.environ.get("UPLOADS_PER_HOUR_ALL", 200))
+_recent, _everyone = {}, []
 
 
-def _rate_ok(request):
-    ip = (request.headers.get("x-forwarded-for") or request.client.host or "?").split(",")[0].strip()
+def _client_ip(request):
+    """The visitor's address. Behind a proxy it is the last X-Forwarded-For entry: the proxy
+    adds the address it saw at the end, and anything before that was sent by the visitor
+    and can be made up."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "?"
+
+
+def _rate_limited(request):
+    """Why this upload is refused, or None if it's allowed."""
     now = time.time()
+    _everyone[:] = [t for t in _everyone if now - t < 3600]
+    ip = _client_ip(request)
     hits = [t for t in _recent.get(ip, []) if now - t < 3600]
     if len(hits) >= UPLOADS_PER_HOUR:
-        return False
+        return f"That's {UPLOADS_PER_HOUR} uploads in the last hour. Please try again a bit later, or use the examples."
+    if len(_everyone) >= UPLOADS_PER_HOUR_ALL:
+        return "The site has had a lot of uploads in the last hour. Please try again a bit later, or use the examples."
     _recent[ip] = hits + [now]
-    return True
+    _everyone.append(now)
+    return None
 
 
 def _safe_name(stem):
@@ -160,8 +232,9 @@ def _safe_name(stem):
 
 @app.post("/api/upload")
 async def upload(request: Request, file: UploadFile = File(...)):
-    if not _rate_ok(request):
-        raise HTTPException(429, f"That's {UPLOADS_PER_HOUR} uploads in the last hour. Please try again a bit later, or use the examples.")
+    refused = _rate_limited(request)
+    if refused:
+        raise HTTPException(429, refused)
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED:
         raise HTTPException(400, "Upload a PDF, JPG or PNG of the invoice.")
@@ -170,15 +243,15 @@ async def upload(request: Request, file: UploadFile = File(...)):
         raise HTTPException(400, "That file is empty (0 bytes). Download or export it again, then upload the new copy.")
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(400, "That file is over 10 MB. Upload a smaller scan or photo.")
-    UPLOADS.mkdir(parents=True, exist_ok=True)
+    _uploads().mkdir(parents=True, exist_ok=True)
     _purge_old()
     safe = _safe_name(Path(file.filename).stem)
     name = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}_{safe}{ext}"  # unique even within a second
-    (UPLOADS / name).write_bytes(data)
+    (_uploads() / name).write_bytes(data)
     return {"file": name}
 
 
-RUNNING, RUNNING_LOCK = {}, threading.Lock()   # file name -> pages waiting for its check
+RUNNING, RUNNING_LOCK = {}, threading.Lock()   # (visitor, file name) -> pages waiting for its check
 
 
 @app.get("/api/run/{name}")
@@ -189,14 +262,16 @@ def run_stream(name: str):
     path = _find(name)
     q = queue.Queue()
     # one check per file at a time: a reconnect, or a second click, joins the check already
-    # running instead of starting another one (which would put the bill in history twice)
+    # running instead of starting another one (which would put the bill in history twice).
+    # Per visitor: two visitors checking the same example each get their own check.
+    key = (records.SPACE.get(), name)
     with RUNNING_LOCK:
-        start = name not in RUNNING
-        RUNNING.setdefault(name, []).append(q)
+        start = key not in RUNNING
+        RUNNING.setdefault(key, []).append(q)
 
     def send(item):
         with RUNNING_LOCK:
-            listeners = list(RUNNING.get(name, []))
+            listeners = list(RUNNING.get(key, []))
         for lq in listeners:
             lq.put(item)
 
@@ -208,12 +283,13 @@ def run_stream(name: str):
         except Exception as e:  # never leave the page hanging
             send(("failed", {"message": f"Something went wrong running this invoice: {e}"}))
         with RUNNING_LOCK:
-            listeners = RUNNING.pop(name, [])
+            listeners = RUNNING.pop(key, [])
         for lq in listeners:
             lq.put(None)
 
     if start:
-        threading.Thread(target=work, daemon=True).start()
+        # the thread carries the visitor along, so the check is saved in their history
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
 
     def events():
         yield "retry: 100000\n\n"
@@ -327,7 +403,7 @@ def delete_run(run_id: str):
         r = con.execute("SELECT file, saved FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if not r:
             raise HTTPException(404, "No check with that ID")
-        if (UPLOADS / r["file"]).exists():
+        if (_uploads() / r["file"]).exists():
             _delete_upload(con, r["file"])
         else:  # a sample: only the history entry goes
             if r["saved"]:
@@ -344,7 +420,7 @@ def _log_row(r):
     d = dict(r)
     for k in ("reasons", "next_actions", "checks", "rules"):
         d[k] = json.loads(d[k] or "null")
-    d["file_kept"] = bool((INVOICES / d["file_name"]).exists() or (UPLOADS / d["file_name"]).exists())
+    d["file_kept"] = bool((INVOICES / d["file_name"]).exists() or (_uploads() / d["file_name"]).exists())
     return d
 
 
@@ -437,10 +513,10 @@ def setup():
 
 @app.post("/api/reset")
 def reset():
-    """Clear history and records, and delete every uploaded file with them."""
+    """Clear this visitor's history and records, and delete their uploaded files with them."""
     records.reset()
-    if UPLOADS.exists():
-        for f in UPLOADS.iterdir():
+    if _uploads().exists():
+        for f in _uploads().iterdir():
             if f.is_file():
                 _forget_file(f.name)
     return {"ok": True}

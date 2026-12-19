@@ -8,7 +8,11 @@ __pycache__/
 # things the app creates while running (history, uploads, previews)
 data/billclerk.db
 data/uploads/
+data/spaces/
 data/previews/
 
 # AI readings of uploaded files stay private; only the examples' readings are published
 data/saved_readings/uploads/
+
+# scorer output (python scripts/score.py)
+scores/

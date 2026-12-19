@@ -6,6 +6,7 @@ data/. What changes as invoices are checked lives in SQLite (data/billclerk.db):
   po_billed      how much of each purchase order has been billed so far
   decision_log   the permanent audit trail, never cleared
 `python check_invoices.py --reset` clears the first two and keeps the audit trail."""
+import contextvars
 import csv
 import json
 import sqlite3
@@ -14,6 +15,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 DB = DATA / "billclerk.db"
+# On the public site each visitor gets their own records, kept in data/spaces/<visitor id>/
+# (see VisitorSpace in server.py). SPACE names the current visitor; None means the one shared
+# database above, which is what the command line and a copy running on your own computer use.
+SPACES = DATA / "spaces"
+SPACE = contextvars.ContextVar("space", default=None)
+
+
+def db_path():
+    space = SPACE.get()
+    return DB if space is None else SPACES / space / "billclerk.db"
 
 
 def load_master():
@@ -64,7 +75,9 @@ CREATE TABLE IF NOT EXISTS decision_log (
 
 
 def connect():
-    con = sqlite3.connect(DB)
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
     cols = {r["name"] for r in con.execute("PRAGMA table_info(runs)")}
@@ -120,7 +133,7 @@ def add_phone(con, vendor_id, phone, name):
 
 
 def billed_on_po(con, po_number):
-    """Approved quantity and value already billed per PO line."""
+    """Quantity and value already billed per PO line, by invoices saved to records."""
     rows = con.execute("SELECT line_no, SUM(qty) q, SUM(value) v FROM po_billed "
                        "WHERE po_number=? GROUP BY line_no", (po_number,)).fetchall()
     return {r["line_no"]: {"qty": r["q"], "value": r["v"]} for r in rows}
@@ -194,8 +207,11 @@ def set_saved(con, run_id, saved, policy=None):
         if dup:
             raise SaveError(f"Invoice {dup['invoice_number']} from this vendor is already in records. "
                             "Check this one again to see whether it's a duplicate.")
-    bill = json.loads(r["bill_json"] or "[]") if r["decision"] == "APPROVE" else []
-    if bill and policy:
+    # A held invoice that a person saves to records counts against its order too: holds get
+    # cleared later (a manager signs off, the buyer confirms), and an order that forgot them
+    # would let the next invoice take it over without anyone noticing.
+    bill = json.loads(r["bill_json"] or "[]")
+    if bill and policy and r["decision"] == "APPROVE":
         _, _, _, pos = load_master()
         po = pos.get(bill[0]["po_number"])
         if po:

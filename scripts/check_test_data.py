@@ -33,7 +33,8 @@ po_numbers = {p["po_number"] for p in load_csv("purchase_orders.csv")}
 
 check(validate(buyer["gstin"])["valid"], f"buyer GSTIN {buyer['gstin']}")
 for v in load_csv("vendors.csv"):
-    check(validate(v["gstin"])["valid"], f"vendor GSTIN {v['gstin']}")
+    if v["gstin"]:   # small shops without a GSTIN (Selvi, Kumaran) are meant to have none
+        check(validate(v["gstin"])["valid"], f"vendor GSTIN {v['gstin']}")
 
 for t in truth:
     gt, path = t["ground_truth"], ROOT / "invoices" / t["file"]
