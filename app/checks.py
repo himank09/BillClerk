@@ -8,6 +8,7 @@ Decision logic
   HOLD    if any check needs a human (or a corrected invoice)
   APPROVE only when every check passes
 """
+import functools
 import hashlib
 import json
 import time
@@ -50,6 +51,20 @@ SHORTS = {
     "LINE_NOT_ON_PO": "Has an item that isn't on the order.",
 }
 STATUS = {0: "pass", 1: "warn", 2: "hold", 3: "reject"}
+
+# The example invoices and test bills were made at the start of November 2026 and carry fixed
+# dates. Checked against the real date they would turn "more than a year old" one by one, and
+# T07 would stop being "dated in the future", so the demo's own files are checked as of the
+# day they were made. Every other file is checked against today's date.
+DEMO_AS_OF = date(2026, 11, 2)
+
+
+@functools.lru_cache(maxsize=1)
+def demo_files():
+    """Fingerprints of the example invoices and test bills, so an uploaded copy is recognised too."""
+    return frozenset(hashlib.sha256(p.read_bytes()).hexdigest()
+                     for folder in ("invoices", "test_bills") for p in (records.ROOT / folder).iterdir()
+                     if p.suffix.lower() in (".pdf", ".jpg", ".jpeg", ".png"))
 # holds that only need the buyer to say "yes, this arrived": the Confirm received button clears them
 CONFIRMABLE = {"BUYER_CONFIRM", "NEW_SMALL_SUPPLIER"}
 
@@ -98,6 +113,7 @@ class Run:
         self.extra_phones = records.extra_phones(self.con)   # numbers a clerk has checked and added
         self.ctx = {}            # values later stages need
         self.stages = []
+        self.today = date.today()   # DEMO_AS_OF for the demo's own files (see s_ingest)
 
     # -- helpers ---------------------------------------------------------
     def flag(self, stage, severity, code, message, audience=None, action=None, short=None, vendor_msg=None, row=None):
@@ -166,6 +182,9 @@ class Run:
                       row="Not a PDF or a photo")
             raise Stop("not a PDF or photo")
         self.ctx["sha"] = hashlib.sha256(p.read_bytes()).hexdigest()
+        demo = self.ctx["sha"] in demo_files()
+        if demo:
+            self.today = DEMO_AS_OF
         seen = records.earlier_decisions(self.con, self.ctx["sha"], self.run_id)
         self.ctx["seen_before"] = seen
         if p.stat().st_size == 0:
@@ -191,7 +210,10 @@ class Run:
                       detail=f"{len(seen)} time{'s' if len(seen) != 1 else ''}, last on {seen[0]['decided_at'][:16].replace('T', ' ')}: {seen[0]['decision'].lower()}"
                       if seen else "no, first time this exact file has been seen"),
                  dict(label="Text layer present", ok=textual,
-                 detail="will use the vision model" if not textual else "will read the text directly")],
+                 detail="will use the vision model" if not textual else "will read the text directly")]
+                + ([dict(label="Dates checked as of", ok=None,
+                         detail=f"{DEMO_AS_OF.strftime('%d %b %Y').lstrip('0')}, when this example was made (its dates are fixed)")]
+                   if demo else []),
                 dict(file=p.name, pages=pages, size_kb=p.stat().st_size // 1024, scan=not textual))
 
     def s_extract(self):
@@ -368,7 +390,7 @@ class Run:
 
         d = parse_date(f.get("invoice_date"))
         d, date_unclear = self._second_look_at_date(f, d, checks)
-        age = (date.today() - d).days if d else None
+        age = (self.today - d).days if d else None
         ok_date = d is not None and 0 <= age <= pol["max_invoice_age_days"]
         checks.append(dict(label="Invoice date is valid", ok=ok_date,
                            detail=f"{f.get('invoice_date')} → {d.isoformat()}" if d else f"could not read '{f.get('invoice_date')}'"))
@@ -394,7 +416,7 @@ class Run:
         two-year-old one). So if a hand-written bill's date comes out impossible, the date is read
         a second time on its own before anything is decided. Returns (date to use, unclear?)."""
         max_age = self.policy["max_invoice_age_days"]
-        odd = lambda x: x is not None and not (0 <= (date.today() - x).days <= max_age)  # noqa: E731
+        odd = lambda x: x is not None and not (0 <= (self.today - x).days <= max_age)  # noqa: E731
         if not (f.get("written_by_hand") and odd(d)):
             return d, False
         second = reread_date(self.path, self.progress)
@@ -409,7 +431,7 @@ class Run:
         if d2 and not odd(d2) and second[1]:
             self.flag("validate", "INFO", "DATE_REREAD",
                       f"The hand-written date was first read as {f.get('invoice_date')}, which would make the bill "
-                      f"{'dated in the future' if d > date.today() else 'over a year old'}. A second, careful look at just the date "
+                      f"{'dated in the future' if d > self.today else 'over a year old'}. A second, careful look at just the date "
                       f"reads it as {second[0]} ({fmt(d2)}), so that's used. Glance at the date on the bill when you confirm it.",
                       short=f"Hand-written date read twice: {fmt(d2)}")
             return d2, False

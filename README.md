@@ -25,7 +25,7 @@ Each invoice goes through nine steps:
 ## What else it does
 
 - **Short reasons, full rules.** The result card says what to do and gives the reason in a word or two ("Bank account changed", "Over the order"). Each reason links to its rule on the Rules page, which explains in plain words why it matters and what to do, so anyone can follow a decision without knowing GST or accounting. The bill's own specifics (which numbers, which amounts) are in the list of checks below the card.
-- **Nothing changes until you say so.** Checking an invoice records nothing. *Save to records* is the human sign-off: only saved invoices count when spotting duplicates or adding up what's been billed against an order. *Undo* takes it back.
+- **Nothing changes until you say so.** Checking an invoice records nothing. *Save to records* is the human sign-off: only saved invoices count when spotting duplicates or adding up what's been billed against an order. That includes a held invoice someone saves, since holds are usually cleared later (a manager signs off, the buyer confirms). *Undo* takes it back.
 - **Audit trail.** Every decision is kept permanently with its reasons, the rules in force at the time and a fingerprint of the file. If a vendor asks months later why an invoice was rejected, the answer is there, even if the file was deleted. *Find by file* matches a disputed file to its decision without storing it.
 - **Uploads don't pile up.** An upload you haven't saved can be deleted with one click, and is deleted automatically after 24 hours anyway.
 - **Small shops count too, judged the way a careful clerk would.** Not every supplier has a GSTIN or prints proper invoices. A thread shop's hand-filled bill book, a cash memo, a shop whose GST registration is still being processed: all valid bills, but there's little on them that can be proved, and they're the easiest to fake. So instead of trusting the bill, BillClerk makes sure of three things:
@@ -75,11 +75,20 @@ python check_invoices.py --reset     # clear history and records (the audit trai
 
 Add `--mock` to skip Gemini, `--fresh` to ignore saved readings, `-v` to see every check.
 
+### Tests
+
+```
+pip install -r requirements-dev.txt
+pytest
+```
+
+They run offline in about a second, using the saved correct answers instead of Gemini.
+
 ## Put it online
 
 The repository includes `render.yaml`, so it deploys to [Render](https://render.com) as it is: *New → Blueprint*, pick this repository, and paste your Gemini key when asked. The key stays in Render's settings, never in the code.
 
-On Render's free plan the app sleeps after about 15 minutes without visitors and takes up to a minute to wake. History and uploads start fresh after each restart; the 13 example invoices and their saved readings are part of the code, so they always work. Each visitor can upload 20 files an hour, so nobody can use up the Gemini quota.
+On Render's free plan the app sleeps after about 15 minutes without visitors and takes up to a minute to wake. History and uploads start fresh after each restart; the 13 example invoices and their saved readings are part of the code, so they always work. Each visitor has their own history, records and uploads (kept apart by a cookie, set by `SEPARATE_VISITORS` in `render.yaml`), so one person clearing history or starting the guided tour doesn't wipe anyone else's. Each visitor can upload 20 files an hour, and the whole site 200, so nobody can use up the Gemini quota.
 
 To hide that wait, `docs/index.html` is a small launcher page served free by GitHub Pages, which never sleeps. It opens instantly, explains the wait, wakes the server and opens BillClerk the moment it's ready. Share the launcher's address rather than the app's.
 
@@ -120,6 +129,8 @@ There's no public dataset that links real invoices to purchase orders and a vend
 
 Order matters for two of them: 05 is only a duplicate once 01 is saved, and 04 only goes over the order once 03 is saved. `check_invoices.py --all` and the guided tour both run them in the right order.
 
+The invoices and test bills carry fixed dates from the end of October 2026, so BillClerk checks them as of 2 November 2026, when they were made. Otherwise they'd turn "more than a year old" one by one. Any other file is checked against today's date.
+
 **Want to try more?** `test_bills/` has 38 more invoices it has never seen, one problem each: an unknown vendor, an invalid GSTIN, a bill made out to another company, a wrong total, GST at the wrong rate, a future date, a made-up order number, a quotation pretending to be an invoice, hand-written bills from small shops, GST charged without a GSTIN, a big cash bill, one purchase split into two bills, bill-book numbers that go backwards or start again in April, a second bill book, phone numbers that are a typo or completely different, an amount in words that doesn't match, a cash memo already paid at the counter, and more. Its README lists what each one should get.
 
 ## Assumptions
@@ -143,8 +154,8 @@ Known limits, written down on purpose:
 
 - **The AI can still misread a bill.** BillClerk is built so a misreading ends in a hold, not a wrong payment: the totals must add up, the GSTIN must pass its check digit, a hand-written date that looks impossible is read a second time, and a small shop's bill always needs the buyer's OK. A misreading can still give the wrong *reason* for a hold, and a type of bill nobody has tried yet may be read imperfectly.
 - **Reading speed depends on Google.** Usually 5 to 40 seconds a bill; at busy times Gemini can take two minutes or more, and BillClerk switches to a backup model. It waits rather than failing, and a bill it can't read is held for a person.
-- **No logins.** Anyone using the app can confirm a delivery or save to records under any name. A real deployment would tie each action to the person's own account.
-- **The free server sleeps and forgets.** It sleeps after about 15 minutes without visitors, and history and uploads start fresh after each restart (the 13 examples always work). Each visitor can upload 20 files an hour.
+- **No logins.** Anyone using the app can confirm a delivery or save to records under any name. A real deployment would tie each action to the person's own account. On the public site each browser has its own history, but clearing your cookies starts a new, empty one.
+- **The free server sleeps and forgets.** It sleeps after about 15 minutes without visitors, and history and uploads start fresh after each restart (the 13 examples always work). Each visitor can upload 20 files an hour, and the whole site 200.
 - **Matched against the order only.** No check against goods actually received (a "3-way match").
 - **Simplified tax.** Every item is taxed at 18%. TDS on payments to job workers (stitching, embroidery) and composition-scheme suppliers aren't handled yet; both matter for a garment maker and would be next.
 - **The limits are company settings I chose:** ₹6,000 without an order, ₹25,000 a month per small shop, ₹5,00,000 before a manager signs off. They live in `data/rules.json`. The ₹10,000 daily cash limit is the law.

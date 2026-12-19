@@ -1004,7 +1004,7 @@ function renderResult(el, d, inDrawer) {
     if (!slot) return;
     slot.innerHTML = d.saved
       ? `<span class="saved-note">✓ Saved to records</span> <button class="link" data-undo>Undo</button>`
-      : `<button class="btn primary" data-do-save title="A later copy will be caught as a duplicate${d.decision === "APPROVE" ? ", and the amount counts against the order" : ""}">Save to records</button>`;
+      : `<button class="btn primary" data-do-save title="A later copy will be caught as a duplicate${d.invoice && d.invoice.po ? ", and the amount counts against the order" : ""}">Save to records</button>`;
     const del = el.querySelector("[data-del]"); if (del) del.hidden = !!d.saved;  // records keep their file
     slot.querySelector("[data-do-save]")?.addEventListener("click", () => toggleSave(true));
     slot.querySelector("[data-undo]")?.addEventListener("click", () => toggleSave(false));

@@ -10,5 +10,7 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.7
+      - key: SEPARATE_VISITORS
+        value: "1"    # each visitor gets their own history and uploads (see app/server.py)
       - key: GEMINI_API_KEY
         sync: false   # Render asks for the key once; it is stored there, never in the code
